@@ -67,7 +67,8 @@ private:
                LiveReason reason);
   void markSymbol(Symbol *sym, StringRef reason);
   void mark();
-  void visit(InputSection &sec, SmallVector<InputSection *, 0> &stack);
+  void visit(InputSection &sec, SmallVector<InputSection *, 0> &stack,
+             SmallVector<StringRef, 0> &ddGCRoots);
   void markParallel();
 
   template <class RelTy>
@@ -361,20 +362,11 @@ template <class ELFT, bool TrackWhyLive>
 void MarkLive<ELFT, TrackWhyLive>::run() {
   // Add GC root symbols.
 
-  for (Symbol *sym : ctx.symtab->getSymbols()) {
-    // For now, preserve all symbols required by the embedded unoptimized part
-    // of dynamic debugging. TODO: better support for `--gc-sections`.
-    if (sym->isDynDbgRef) {
-      markSymbol(sym, "dynamic debugging");
-      sym->setFlags(USED);
-      continue;
-    }
-
-    // Preserve externally-visible symbols if the symbols defined by this
-    // file can interpose other ELF file's symbols at runtime.
+  // Preserve externally-visible symbols if the symbols defined by this
+  // file can interpose other ELF file's symbols at runtime.
+  for (Symbol *sym : ctx.symtab->getSymbols())
     if (sym->isExported)
       markSymbol(sym, "externally visible symbol");
-  }
 
   markSymbol(ctx.symtab->find(ctx.arg.entry), "entry point");
   markSymbol(ctx.symtab->find(ctx.arg.init), "initializer function");
@@ -388,6 +380,10 @@ void MarkLive<ELFT, TrackWhyLive>::run() {
     markSymbol(entry.acleSeSym, "ARM CMSE symbol");
   }
 
+  if (ctx.inDynDbgLink)
+    for (const StringRef &s : ctx.dynDbgInnerGCRoots)
+      markSymbol(ctx.symtab->find(s), "dynamic debugging");
+
   // Mark .eh_frame sections as live because there are usually no relocations
   // that point to .eh_frames. Otherwise, the garbage collector would drop
   // all of them. We also want to preserve personality routines and LSDA
@@ -396,7 +392,7 @@ void MarkLive<ELFT, TrackWhyLive>::run() {
     scanEhFrameSection(*eh);
   // See markUsedSymbols.
   bool markUsed =
-      ctx.arg.copyRelocs &&
+      ctx.arg.copyRelocs && !ctx.dynDbgRelocatable &&
       (ctx.arg.discard != DiscardPolicy::None || ctx.arg.retainSymbols);
   for (InputSectionBase *sec : ctx.inputSections) {
     if (sec->flags & SHF_GNU_RETAIN) {
@@ -455,6 +451,9 @@ void MarkLive<ELFT, TrackWhyLive>::run() {
     }
   }
 
+  if (ctx.hasDynDbg && ctx.dynDbgGCMutexPool.empty())
+    ctx.dynDbgGCMutexPool = std::vector<std::mutex>(ctx.arg.threadCount);
+
   if constexpr (TrackWhyLive)
     mark();
   else
@@ -494,6 +493,28 @@ void MarkLive<ELFT, TrackWhyLive>::mark() {
     for (const typename ELFT::Crel &rel : rels.crels)
       resolveReloc(sec, rel, false);
 
+    auto getDynDbgGCInfo = [&]() -> const DynDbgGCInfo * {
+      if (ctx.hasDynDbg)
+        if (InputSection *is = dyn_cast<InputSection>(&sec))
+          return is->getDynDbgGCInfo();
+      return nullptr;
+    };
+
+    if (const DynDbgGCInfo *gi = getDynDbgGCInfo()) {
+      ctx.dynDbgInnerGCRoots.append(gi->roots);
+
+      for (Symbol *sym : gi->refs) {
+        sym->setFlags(USED);
+        if (auto *ss = dyn_cast<SharedSymbol>(sym)) {
+          if (!ss->isWeak())
+            whyLive.try_emplace(sym, LiveReason{&sec, "dynamic debugging"});
+        } else if (auto *d = dyn_cast<Defined>(sym)) {
+          if (auto *isec = dyn_cast_or_null<InputSectionBase>(d->section))
+            enqueue(isec, d->value, sym, {&sec, "dynamic debugging"});
+        }
+      }
+    }
+
     for (InputSectionBase *isec : sec.dependentSections)
       enqueue(isec, /*offset=*/0, /*sym=*/nullptr,
               {&sec, "depended on by section"});
@@ -508,8 +529,9 @@ void MarkLive<ELFT, TrackWhyLive>::mark() {
 // Mark the sections that sec references and push the newly marked ones onto
 // stack.
 template <class ELFT, bool TrackWhyLive>
-void MarkLive<ELFT, TrackWhyLive>::visit(
-    InputSection &sec, SmallVector<InputSection *, 0> &stack) {
+void MarkLive<ELFT, TrackWhyLive>::visit(InputSection &sec,
+                                         SmallVector<InputSection *, 0> &stack,
+                                         SmallVector<StringRef, 0> &ddGCRoots) {
   auto mark = [&](InputSectionBase *target) {
     auto &part = utils::atomicRef(target->partition);
     // Optimistic load-then-exchange avoids expensive atomic RMW on
@@ -519,6 +541,12 @@ void MarkLive<ELFT, TrackWhyLive>::visit(
       return;
     if (auto *s = dyn_cast<InputSection>(target))
       stack.push_back(s);
+  };
+  auto markSectionPiece = [&](MergeInputSection *ms, uint64_t offset) {
+    auto &piece = ms->getSectionPiece(offset);
+    auto &word = utils::atomicRef(*(&piece.inputOff + 1));
+    constexpr uint32_t liveBit = sys::IsBigEndianHost ? (1U << 31) : 1U;
+    word.fetch_or(liveBit, std::memory_order_relaxed);
   };
   auto resolveEdge = [&](const auto &rel) {
     Symbol &sym = sec.file->getRelocTargetSym(rel);
@@ -535,10 +563,7 @@ void MarkLive<ELFT, TrackWhyLive>::visit(
           if (offset >= ms->content().size())
             return;
         }
-        auto &piece = ms->getSectionPiece(offset);
-        auto &word = utils::atomicRef(*(&piece.inputOff + 1));
-        constexpr uint32_t liveBit = sys::IsBigEndianHost ? (1U << 31) : 1U;
-        word.fetch_or(liveBit, std::memory_order_relaxed);
+        markSectionPiece(ms, offset);
       }
       mark(relSec);
       return;
@@ -557,6 +582,24 @@ void MarkLive<ELFT, TrackWhyLive>::visit(
     mark(isec);
   if (sec.nextInSectionGroup)
     mark(sec.nextInSectionGroup);
+
+  if (ctx.hasDynDbg) {
+    if (const DynDbgGCInfo *gi = sec.getDynDbgGCInfo()) {
+      ddGCRoots.append(gi->roots);
+
+      for (Symbol *sym : gi->refs) {
+        if (!sym->hasFlag(USED))
+          sym->setFlags(USED);
+        if (auto *d = dyn_cast<Defined>(sym)) {
+          if (auto *relSec = dyn_cast_or_null<InputSectionBase>(d->section)) {
+            if (auto *ms = dyn_cast<MergeInputSection>(relSec))
+              markSectionPiece(ms, d->value);
+            mark(relSec);
+          }
+        }
+      }
+    }
+  }
 }
 
 // Level-synchronous marking with depth-first workers. Each level is a
@@ -579,13 +622,14 @@ void MarkLive<ELFT, TrackWhyLive>::markParallel() {
     std::atomic<size_t> nextChunk{numThreads * chunkSize};
     parallelFor(0, numThreads, [&](size_t shard) {
       SmallVector<InputSection *, 0> stack;
+      SmallVector<StringRef, 0> ddGCRoots;
       size_t visited = 0;
       for (size_t begin = shard * chunkSize, end = level.size(); begin < end;
            begin = nextChunk.fetch_add(chunkSize, std::memory_order_relaxed)) {
         stack.append(level.begin() + begin,
                      level.begin() + std::min(begin + chunkSize, end));
         while (!stack.empty()) {
-          visit(*stack.pop_back_val(), stack);
+          visit(*stack.pop_back_val(), stack, ddGCRoots);
           // Move the stack only after 256 visits in this level: each level
           // ends with a barrier, and moving it sooner would add many levels
           // on deep, narrow graphs.
@@ -596,6 +640,10 @@ void MarkLive<ELFT, TrackWhyLive>::markParallel() {
             stack.clear();
           }
         }
+      }
+      if (ctx.hasDynDbg) {
+        std::lock_guard<std::mutex> lock(mu);
+        ctx.dynDbgInnerGCRoots.append(ddGCRoots);
       }
       anyIdle.store(true, std::memory_order_relaxed);
     });
